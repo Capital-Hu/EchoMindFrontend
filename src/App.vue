@@ -88,7 +88,7 @@
             </button>
             <button class="trace-toggle" @click="inspectorDialog.showModal()">
               <AppIcon name="panel" />
-              <span>运行详情</span>
+              <span>{{ lastTrace?.trace?.toolCalls?.length ? `执行记录 · ${lastTrace.trace.toolCalls.length}` : '运行详情' }}</span>
             </button>
           </div>
         </div>
@@ -109,7 +109,8 @@
                       <span v-if="item.error" class="error-label">请求失败</span>
                       <small v-else-if="item.role === 'assistant'">{{ currentBackend.label }} Agent</small>
                     </div>
-                    <p>{{ item.content }}</p>
+                    <TurnProgress v-if="item.progress" :progress="item.progress" />
+                    <p v-if="item.content || !item.progress" :class="{ streaming: item.progress }"><template v-for="(part, index) in emphasisParts(item.content)" :key="index"><strong v-if="part.bold">{{ part.text }}</strong><template v-else>{{ part.text }}</template></template></p>
                     <span v-if="item.meta && !item.error" class="agent-tag">
                       <AppIcon name="route" />
                       {{ item.meta }}
@@ -117,20 +118,14 @@
                     <details v-if="item.trace?.toolCalls?.length || item.trace?.toolsUsed?.length" class="message-trace">
                       <summary>
                         <AppIcon name="chevron" />
-                        <span>工具调用</span>
+                        <span>工具调用 · 参数与结果</span>
                         <span class="count-tag">{{ item.trace.toolCalls?.length || 0 }}</span>
                       </summary>
-                      <div v-for="(call, index) in item.trace.toolCalls" :key="`${item.id}-${index}`" class="trace-call-item">
-                        <div class="trace-call-meta">
-                          <strong>{{ call.tool_name || 'unknown_tool' }}</strong>
-                          <span :class="call.success ? 'success' : 'danger'">{{ call.success ? '成功' : '失败' }}</span>
-                        </div>
-                        <pre>{{ formatJson(call.input || {}) }}</pre>
-                      </div>
+                      <ToolEvidence :calls="item.trace.toolCalls || []" />
                       <p v-if="!item.trace.toolCalls?.length" class="muted">已调用：{{ item.trace.toolsUsed.join(' · ') }}</p>
                     </details>
                     <button
-                      v-if="item.role === 'assistant' && !item.error"
+                      v-if="item.role === 'assistant' && !item.error && !item.progress"
                       class="icon-button copy-button"
                       @click="copyMessage(item.content)"
                       aria-label="复制回复"
@@ -140,7 +135,7 @@
                     </button>
                   </div>
                 </article>
-                <div v-if="busy && pendingAction === 'chat'" class="thinking" role="status">
+                <div v-if="busy && pendingAction === 'chat' && settings.backend !== 'python'" class="thinking" role="status">
                   <span class="message-avatar">E</span>
                   <span class="thinking-dots">
                     <i></i>
@@ -166,7 +161,7 @@
                 <div class="composer-bottom">
                   <span class="routing-label">
                     <AppIcon name="route" />
-                    自动路由
+                    {{ settings.backend === 'python' ? '多 Agent 协作' : '自动路由' }}
                   </span>
                   <div class="send-controls">
                     <span class="keyboard-hint">⌘ / Ctrl + Enter</span>
@@ -184,10 +179,10 @@
               </form>
               <div v-if="!messages.length" class="prompt-grid">
                 <button v-for="prompt in prompts" :key="prompt.label" @click="usePrompt(prompt.text)">
-                  <AppIcon :name="prompt.label === '退款申请' ? 'route' : prompt.label === '技术排查' ? 'sliders' : 'document'" />
+                  <AppIcon :name="prompt.icon" />
                   <span>
                     <strong>{{ prompt.label }}</strong>
-                    <small>{{ prompt.label === '退款申请' ? '了解订单与售后流程' : prompt.label === '技术排查' ? '排查登录与使用问题' : '解答开票相关问题' }}</small>
+                    <small>{{ prompt.hint }}</small>
                   </span>
                   <AppIcon class="prompt-arrow" name="northeast" />
                 </button>
@@ -297,7 +292,7 @@
             <div v-for="skill in skillsData.skills" :key="skill.name" class="skill-item">
               <span class="skill-dot"></span>
               <strong>{{ skill.name }}</strong>
-              <span>{{ skill.description || '业务规范能力' }}</span>
+              <span>{{ skill.description || '业务规范能力' }}<template v-if="skill.agents?.length"> · {{ skill.agents.join(' / ') }}</template></span>
               <small>{{ skill.content_chars || 0 }} chars</small>
             </div>
             <p v-if="!skillsData.skills?.length" class="skills-empty">暂无已加载能力，连接服务后刷新查看。</p>
@@ -309,14 +304,42 @@
           <div class="heading-copy">
             <span class="kicker">EVALUATION LAB</span>
             <h1>评测中心</h1>
-            <p>检查意图识别、回复质量与回归结果。</p>
+            <p>{{ settings.backend === 'python' ? 'τ²-bench 零售任务：官方用户模拟器、工具环境与判分。' : '检查意图识别、回复质量与回归结果。' }}</p>
           </div>
-          <button @click="performAction('evaluation', runEvaluation)" :disabled="busy">
+          <button v-if="settings.backend === 'python'" @click="openEvaluationPage">
+            <AppIcon name="northeast" />
+            打开评测页面
+          </button>
+          <button v-else @click="performAction('evaluation', runEvaluation)" :disabled="busy">
             <AppIcon :name="busy && pendingAction === 'evaluation' ? 'refresh' : 'play'" :class="{ spinning: busy && pendingAction === 'evaluation' }" />
             {{ busy && pendingAction === 'evaluation' ? '评测运行中' : '运行评测' }}
           </button>
         </div>
-        <div v-if="evalData" class="evaluation-content">
+        <section v-if="settings.backend === 'python'" class="workspace-card tau-runs">
+          <div class="card-heading">
+            <div>
+              <span class="kicker">TAU²-BENCH RUNS</span>
+              <h2>评测记录</h2>
+            </div>
+            <button class="text-button" @click="loadTauRuns">
+              <AppIcon name="refresh" />
+              刷新
+            </button>
+          </div>
+          <p v-if="tauRuns?.error" class="muted">评测服务不可用：{{ tauRuns.error }}</p>
+          <p v-else-if="!tauRuns" class="muted">正在读取评测记录…</p>
+          <p v-else-if="!tauRuns.length" class="muted">还没有评测记录，在评测页面中选择题集后启动。</p>
+          <div v-else class="tau-run-list">
+            <div v-for="run in tauRuns" :key="run.id" class="tau-run">
+              <strong>{{ run.id }}</strong>
+              <span :class="['tau-run-status', run.status]">{{ tauRunLabel(run.status) }}</span>
+              <span>{{ run.config?.split }} · {{ run.config?.task_id?.length || '全部' }} 题 × {{ run.config?.trials }} · {{ run.model }}</span>
+              <span>通过 {{ run.summary?.successful }} / {{ run.summary?.completed }}（计划 {{ run.summary?.planned }}）</span>
+              <b>{{ run.summary?.pass_hat_k?.['1'] != null ? `pass^1 ${formatPercent(run.summary.pass_hat_k['1'])}` : '—' }}</b>
+            </div>
+          </div>
+        </section>
+        <div v-else-if="evalData" class="evaluation-content">
           <div class="evaluation-summary">
             <div class="score-hero">
               <span>PASS RATE · 通过率</span>
@@ -467,6 +490,7 @@ import {
   addKnowledge,
   backendMeta,
   createInitialSettings,
+  evaluationPageUrl,
   reloadSkills,
   requestChat,
   requestHealth,
@@ -475,13 +499,18 @@ import {
   requestSearch,
   requestToolTrace,
   requestSkills,
+  requestTauRuns,
   runEvaluation as requestEvaluation,
   saveSettings,
+  streamChat,
   uploadKnowledge
 } from './lib/backends'
+import { applyTurnEvent, createTurnProgress, emphasisParts } from './lib/chatStream.js'
 
 import AppIcon from './components/AppIcon.vue'
 import RequestInspector from './components/RequestInspector.vue'
+import ToolEvidence from './components/ToolEvidence.vue'
+import TurnProgress from './components/TurnProgress.vue'
 
 import { createRequestState } from './lib/requestState'
 
@@ -511,17 +540,27 @@ const views = [
   { id: 'knowledge', label: '知识库', icon: 'book' },
   { id: 'evaluation', label: '评测', icon: 'chart' }
 ]
-const prompts = [
-  { label: '退款申请', text: '我想申请退款，订单号是 #12345' },
-  { label: '技术排查', text: '登录时提示错误，应该怎么排查？' },
-  { label: '发票咨询', text: '发票多久可以开具？' }
-]
+const PROMPTS = {
+  // Python 后端的演示数据属于 u1001，示例直接用演示订单。
+  python: [
+    { label: '查订单', icon: 'document', hint: '调查 Agent 读取订单与商品', text: '我最近买了什么？' },
+    { label: '申请退货', icon: 'route', hint: '准备 → 审核 → 确认后提交', text: '订单 ORD-DEMO-1002 的帆布包我想退货' },
+    { label: '查政策', icon: 'sliders', hint: '订单与知识库并行查询', text: 'ORD-DEMO-1004 签收很久了还能退吗？退货政策是怎样的？' }
+  ],
+  java: [
+    { label: '退款申请', icon: 'route', hint: '了解订单与售后流程', text: '我想申请退款，订单号是 #12345' },
+    { label: '技术排查', icon: 'sliders', hint: '排查登录与使用问题', text: '登录时提示错误，应该怎么排查？' },
+    { label: '发票咨询', icon: 'document', hint: '解答开票相关问题', text: '发票多久可以开具？' }
+  ]
+}
+const prompts = computed(() => PROMPTS[settings.backend] || PROMPTS.java)
 const currentView = computed(() => views.find(view => view.id === activeView.value))
 const monitorData = ref({ agent_stats: {}, tool_stats: {}, active_alerts: [], suggestions: [] })
 const skillsData = ref({ count: 0, skills: [], errors: [] })
 const lastResponse = ref(null)
 const lastTrace = ref(null)
 const evalData = ref(null)
+const tauRuns = ref(null)
 const toast = ref('')
 let toastTimer
 let messageSequence = 0
@@ -576,6 +615,7 @@ function saveConnection() {
     searchResults.value = []
     searched.value = false
     evalData.value = null
+    tauRuns.value = null
     monitorData.value = { agent_stats: {}, tool_stats: {}, active_alerts: [], suggestions: [] }
     skillsData.value = { count: 0, skills: [], errors: [] }
     knowledgeCount.value = '—'
@@ -613,6 +653,7 @@ function switchBackend(type) {
   monitorData.value = { agent_stats: {}, tool_stats: {}, active_alerts: [], suggestions: [] }
   skillsData.value = { count: 0, skills: [], errors: [] }
   evalData.value = null
+  tauRuns.value = null
   settings.backend = type
   persist()
   healthOk.value = false
@@ -625,7 +666,26 @@ function switchBackend(type) {
 }
 
 async function refreshConsole() {
-  await Promise.allSettled([checkHealth(), loadStats(), loadMonitor(), loadSkills()])
+  await Promise.allSettled([checkHealth(), loadStats(), loadMonitor(), loadSkills(),
+    settings.backend === 'python' ? loadTauRuns() : null])
+}
+
+async function loadTauRuns() {
+  const request = requestState.begin('tau-runs')
+  try {
+    const data = await requestTauRuns(request.backend, request.settings)
+    if (request.isCurrent()) tauRuns.value = Array.isArray(data) ? data : []
+  } catch (error) {
+    if (request.isCurrent()) tauRuns.value = { error: error.message }
+  }
+}
+
+function openEvaluationPage() {
+  window.open(evaluationPageUrl(settings.backend, settings), '_blank', 'noopener')
+}
+
+function tauRunLabel(status) {
+  return { completed: '已完成', running: '运行中', failed: '失败', cancelled: '已取消', queued: '排队中' }[status] || status
 }
 
 async function checkHealth() {
@@ -702,29 +762,54 @@ async function sendMessage() {
   nextTick(() => messageList.value?.scrollTo({ top: messageList.value.scrollHeight, behavior: 'smooth' }))
   const request = requestState.begin('action')
   busy.value = true
+  let pending = null
   try {
-    const response = await requestChat(request.backend, request.settings, content)
+    let response
+    if (request.backend === 'python') {
+      messages.value.push({ id: createMessageId(), role: 'assistant', content: '', progress: createTurnProgress() })
+      pending = messages.value[messages.value.length - 1]
+      response = await streamChat(request.settings, content, event => {
+        if (!request.isCurrent()) return
+        applyTurnEvent(pending.progress, event)
+        pending.content = pending.progress.draft
+        if (event.type === 'delta' || event.type === 'agent_start') scrollToEnd()
+      })
+    } else {
+      response = await requestChat(request.backend, request.settings, content)
+    }
     if (!request.isCurrent()) return
     if (response.conversationId && !settings.conversationId) {
       settings.conversationId = response.conversationId
       persist()
     }
-    const trace = await loadToolTrace(response.requestId, request)
+    const trace = request.backend === 'python'
+      ? { found: true, trace: { toolsUsed: response.toolsUsed, toolCalls: response.toolTraces } }
+      : await loadToolTrace(response.requestId, request)
     if (!request.isCurrent()) return
     lastResponse.value = response
     lastTrace.value = trace
-    const meta = [response.intent, response.primaryAgent || response.agentType, response.knowledgeUsed ? 'RAG' : '', response.escalated ? '转人工' : ''].filter(Boolean).join(' · ')
-    messages.value.push({ id: createMessageId(), role: 'assistant', content: response.response, meta, trace: lastTrace.value?.trace || null })
+    const meta = response.agentRuns?.length
+      ? [[...new Set(response.agentRuns.map(run => run.agent))].join(' → '), response.escalated ? '已记录人工交接' : '',
+        response.success ? '' : '处理失败'].filter(Boolean).join(' · ')
+      : [response.intent, response.primaryAgent || response.agentType, response.knowledgeUsed ? 'RAG' : '', response.escalated ? '转人工' : ''].filter(Boolean).join(' · ')
+    const reply = { content: response.response, meta, trace: lastTrace.value?.trace || null, progress: null }
+    if (pending) Object.assign(pending, reply)
+    else messages.value.push({ id: createMessageId(), role: 'assistant', ...reply })
     await loadMonitor()
   } catch (error) {
     if (!request.isCurrent()) return
-    messages.value.push({ id: createMessageId(), role: 'assistant', content: error.message, meta: '请求失败', error: true })
+    const failure = { content: error.message, meta: '请求失败', error: true, progress: null }
+    if (pending) Object.assign(pending, failure)
+    else messages.value.push({ id: createMessageId(), role: 'assistant', ...failure })
   } finally {
     if (!request.isCurrent()) return
     busy.value = false
-    await nextTick()
-    messageList.value?.scrollTo({ top: messageList.value.scrollHeight, behavior: 'smooth' })
+    scrollToEnd()
   }
+}
+
+function scrollToEnd() {
+  nextTick(() => messageList.value?.scrollTo({ top: messageList.value.scrollHeight, behavior: 'smooth' }))
 }
 
 function usePrompt(prompt) { draft.value = prompt; nextTick(() => composerInput.value?.focus()) }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import vm from 'node:vm'
 import { createRequestState } from '../src/lib/requestState.js'
+import { applyTurnEvent, createTurnProgress } from '../src/lib/chatStream.js'
 
 function state() { return { backend:'python', userId:'a', conversationId:'', endpoints:{python:'/py',java:'/java'} } }
 
@@ -71,4 +72,32 @@ test('stale eval response does not clear a new operation busy state', async () =
   await task
   assert.equal(context.evalData.value,'new')
   assert.equal(context.busy.value,true)
+})
+
+test('Python chat streams into one message and finishes with its own evidence', async () => {
+  const settings = state(), requests = createRequestState(settings)
+  const calls = [{ tool_name: 'return_submit', input: { preparation_id: 'PREP-1' }, result: { data: { return_id: 'RET-1' } } }]
+  const drafts = []
+  const context = vm.createContext({ settings, requestState: requests, createTurnProgress, applyTurnEvent,
+    draft: { value: '确认提交' }, busy: { value: false }, messages: { value: [] },
+    lastResponse: { value: null }, lastTrace: { value: null }, messageList: { value: null },
+    nextTick: async fn => fn?.(), createMessageId: () => 'message', persist: () => {}, loadMonitor: async () => {},
+    scrollToEnd: () => {},
+    streamChat: async (_settings, _message, onEvent) => {
+      for (const text of ['申请', '已提交']) {
+        onEvent({ type: 'delta', text })
+        drafts.push(context.messages.value[1].content)
+      }
+      return { backend: 'python', response: '申请已提交', toolTraces: calls, toolsUsed: ['return_submit'] }
+    },
+    requestChat: () => assert.fail('Python must stream'),
+    loadToolTrace: () => assert.fail('Python must use the evidence returned by chat')
+  })
+  loadFunction('sendMessage', context)
+  await context.sendMessage()
+  assert.deepEqual(drafts, ['申请', '申请已提交'])
+  assert.equal(context.messages.value.length, 2)
+  assert.equal(context.messages.value[1].progress, null)
+  assert.equal(context.lastTrace.value.trace.toolCalls, calls)
+  assert.equal(context.messages.value[1].trace.toolCalls, calls)
 })

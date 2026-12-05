@@ -1,4 +1,5 @@
 import { pollEvaluation } from './evaluationJobs.js'
+import { parseSse } from './chatStream.js'
 const DEFAULT_BACKENDS = {
   python: {
     id: 'python',
@@ -81,22 +82,22 @@ export async function runEvaluation(type, settings, body = null, options = {}) {
   }
 }
 
+// Python 后端的 τ²-bench 评测由独立服务运行，前端只列出运行记录，并链接到后端自带的评测页面。
+export async function requestTauRuns(type, settings) {
+  return requestFor(type, settings, '/eval/api/runs')
+}
+
+export function evaluationPageUrl(type, settings) {
+  return `${backendMeta(type, settings).baseUrl}/eval`
+}
+
 export async function requestSearch(type, settings, query, topK = 5) {
   const params = new URLSearchParams({ query, top_k: String(topK) })
   return requestFor(type, settings, `/search?${params}`, { method: 'POST' })
 }
 
 export async function requestChat(type, settings, message) {
-  const meta = backendMeta(type, settings)
-  const payload = buildChatPayload(type, settings, message)
-  const attemptKey = JSON.stringify([type, meta.baseUrl, settings.userId, settings.conversationId, message])
-  if (type === 'python') {
-    if (!chatAttempts.has(attemptKey)) {
-      if (chatAttempts.size > 100) chatAttempts.clear()
-      chatAttempts.set(attemptKey, crypto.randomUUID())
-    }
-    payload.client_request_id = chatAttempts.get(attemptKey)
-  }
+  const { payload, attemptKey } = chatAttempt(type, settings, message)
   const raw = await requestFor(type, settings, '/chat', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -104,6 +105,56 @@ export async function requestChat(type, settings, message) {
   })
   chatAttempts.delete(attemptKey)
   return normalizeChatResponse(type, raw)
+}
+
+// Python 后端的流式对话：onEvent 收到每个过程事件，返回值与 requestChat 相同。
+// 重试同一条消息会带上同一个 client_request_id，后端直接返回已完成的结果。
+export async function streamChat(settings, message, onEvent) {
+  const { payload, attemptKey } = chatAttempt('python', settings, message)
+  const headers = new Headers({ 'Content-Type': 'application/json', Accept: 'text/event-stream' })
+  if (settings.pythonToken) headers.set('Authorization', `Bearer ${settings.pythonToken}`)
+  const response = await fetch(`${backendMeta('python', settings).baseUrl}/chat/stream`, {
+    method: 'POST', headers, body: JSON.stringify(payload), signal: AbortSignal.timeout(180000)
+  })
+  if (!response.ok) {
+    const error = new Error(`${response.status} ${response.statusText}: ${await response.text()}`)
+    error.status = response.status
+    throw error
+  }
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+  let buffer = ''
+  for (;;) {
+    const { value, done } = await reader.read()
+    if (done) break
+    const parsed = parseSse(buffer + value)
+    buffer = parsed.rest
+    for (const event of parsed.events) {
+      if (event.type === 'done') {
+        chatAttempts.delete(attemptKey)
+        return normalizeChatResponse('python', event.response)
+      }
+      if (event.type === 'error') {
+        const error = new Error(`${event.status}: ${event.detail}`)
+        error.status = event.status
+        throw error
+      }
+      onEvent(event)
+    }
+  }
+  throw new Error('连接在回复完成前断开；重新发送同一条消息会取回处理结果')
+}
+
+function chatAttempt(type, settings, message) {
+  const payload = buildChatPayload(type, settings, message)
+  const attemptKey = JSON.stringify([type, backendMeta(type, settings).baseUrl, settings.userId, settings.conversationId, message])
+  if (type === 'python') {
+    if (!chatAttempts.has(attemptKey)) {
+      if (chatAttempts.size > 100) chatAttempts.clear()
+      chatAttempts.set(attemptKey, crypto.randomUUID())
+    }
+    payload.client_request_id = chatAttempts.get(attemptKey)
+  }
+  return { payload, attemptKey }
 }
 
 export async function requestToolTrace(type, settings, requestId) {
@@ -141,9 +192,9 @@ function normalizeChatResponse(type, raw) {
   return {
     backend: type,
     conversationId: raw.conversation_id || raw.conversationId || raw.conv_id || '',
-    requestId: raw.request_id || raw.requestId || '',
+    requestId: raw.request_id || raw.requestId || raw.workflow?.request_id || '',
     response: raw.response || '',
-    intent: raw.intent || 'other',
+    intent: raw.intent || '',
     intentGroup: raw.intent_group || raw.intentGroup || 'other',
     agentType: raw.agent_type || raw.agentType || '',
     agentTypes: raw.agent_types || raw.agentTypes || [],
@@ -154,11 +205,18 @@ function normalizeChatResponse(type, raw) {
     entities: raw.entities || {},
     intentConfidence: Number(raw.intent_confidence ?? raw.intentConfidence ?? 0),
     intentSourceScores: raw.intent_source_scores || raw.intentSourceScores || {},
+    success: raw.success ?? true,
     escalated: Boolean(raw.escalated),
     latencyMs: Number(raw.latency_ms ?? raw.latencyMs ?? 0),
     knowledgeUsed: Boolean(raw.knowledge_used ?? raw.knowledgeUsed),
     verified: raw.verified,
     grounded: raw.grounded,
+    problemRecord: raw.problem_record && Object.keys(raw.problem_record).length ? raw.problem_record : null,
+    problemRecordError: raw.problem_record_error || '',
+    toolTraces: raw.tool_traces || [],
+    toolsUsed: raw.tools_used || (raw.tool_traces || []).map(trace => trace.tool_name),
+    agentRuns: raw.agent_runs || [],
+    usage: raw.usage || null,
     raw
   }
 }
@@ -182,7 +240,7 @@ async function requestFor(type, settings, path, options = {}) {
   const headers = new Headers(options.headers || {})
   if (type === 'python' && settings.pythonToken) headers.set('Authorization', `Bearer ${settings.pythonToken}`)
   return requestJson(backendMeta(type, settings).baseUrl, path, { ...options, headers,
-    signal: options.signal || AbortSignal.timeout(path === '/chat' ? 55000 : 20000) })
+    signal: options.signal || AbortSignal.timeout(path === '/chat' ? 120000 : 20000) })
 }
 
 async function requestJson(baseUrl, path, options = {}) {
